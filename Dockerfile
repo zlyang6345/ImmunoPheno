@@ -82,6 +82,9 @@ RUN pip install \
     "graphviz==0.20.3" \
     "pydot==2.0.0"
     
+# Lets the interactive gating plot (port 8050) be opened from outside the container
+ENV IMMUNOPHENO_PLOT_HOST=0.0.0.0
+
 EXPOSE 8888 8050
 
 WORKDIR "${HOME}"

@@ -1008,10 +1008,40 @@ def _prune_tree(tree, node_id=0):
         if _is_leaf(tree, left_child) and _is_leaf(tree, right_child) and left_class == right_class:
             tree.children_left[node_id] = _tree.TREE_LEAF
             tree.children_right[node_id] = _tree.TREE_LEAF
-            tree.value[node_id] = tree.value[left_child] + tree.value[right_child]
+            # tree.value[node_id] already describes the cells of both children, so it stays as it is
             return left_class
 
     return None
+
+def _purity_and_yield(tree, data, labels):
+    """
+    Counts the cells in every leaf node (gate) of a fitted decision tree
+
+    The cells are counted directly, because the content of tree.tree_.value depends on the
+    version of scikit-learn: numbers of cells before 1.3, fractions since then.
+
+    Parameters:
+        tree (DecisionTreeClassifier): fitted (and pruned) tree. Its classes_ must be
+            the original labels
+        data (pd.DataFrame): cells x antibodies, the data used to fit the tree
+        labels (pd.Series): label of every cell
+
+    Returns:
+        metrics (dict): leaf node ID -> (purity, yield), both between 0 and 1.
+            purity: share of the cells in the gate that belong to its cell type
+            yield: share of all cells of this cell type that are in the gate
+    """
+    labels = np.asarray(labels)
+    leaf_of_cell = tree.apply(data)
+
+    metrics = {}
+    for leaf_node in np.unique(leaf_of_cell):
+        cell_type = tree.classes_[np.argmax(tree.tree_.value[leaf_node])]
+        labels_in_gate = labels[leaf_of_cell == leaf_node]
+        num_correct = np.sum(labels_in_gate == cell_type)
+        metrics[int(leaf_node)] = (float(num_correct / len(labels_in_gate)),
+                                   float(num_correct / np.sum(labels == cell_type)))
+    return metrics
 
 #   Getting paths to each leaf node in the decision tree
 def _get_leaf_paths(tree, feature_names=None, class_names=None):
@@ -3125,15 +3155,18 @@ class ImmunoPhenoDB_Connect:
         # Create decision tree
         cart.generate_tree2(k=panel_size, max_itr=max_itr, random_state=random_state)
 
+        if cart.tree is None:
+            raise Exception(f"Error. No decision tree with exactly {panel_size} antibodies was found. "
+                            "Try another panel_size.")
+
         # Prune the decision tree to remove pairs of leaf nodes with the same class (cell population) name
         _prune_tree(cart.tree.tree_) 
 
         # Retrieve top features (optimal antibodies)
         optimal_ab = cart.feature_importance
 
-        if cart.tree is None:
-            print("Unable to generate tree")
-            return
+        # Purity and yield of every gate. This needs the original class names, which are replaced below
+        gate_metrics = _purity_and_yield(cart.tree, normalized_counts, idCLs["idCL"])
 
         # Add readable cell type names to tree classes prior to plot generation
         modified_class_names = []
@@ -3163,19 +3196,7 @@ class ImmunoPhenoDB_Connect:
                 if "node" in condition:
                     # This is a leaf node
                     leaf_node = int(condition.split("node: ", 1)[1])
-                    
-                    root_values_vector = cart.tree.tree_.value[0]
-                    class_index = np.argmax(cart.tree.tree_.value[leaf_node])
-
-                    total_num_samples = cart.tree.tree_.n_node_samples[leaf_node]
-                    class_values = cart.tree.tree_.value[leaf_node][0][class_index]
-                    root_values = root_values_vector[0][class_index]
-                    
-                    purity = class_values/total_num_samples
-                    yield_val = class_values/root_values
-
-                    inner_dict["purity"] = purity
-                    inner_dict["yield"] = yield_val
+                    inner_dict["purity"], inner_dict["yield"] = gate_metrics[leaf_node]
                 elif "class" in condition:
                     inner_dict["class"] = condition.split("class: ", 1)[1]
                 else:

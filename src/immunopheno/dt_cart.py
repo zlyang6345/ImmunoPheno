@@ -1,4 +1,5 @@
 import math
+import os
 import warnings
 import pandas as pd
 from matplotlib import pyplot as plt
@@ -1178,10 +1179,24 @@ class CART(Algo):
                 data_index_stack.append(smaller_than_threshold)
 
         # prepare for plotting
-        # to get the depth of the tree
-        tree_depth = self.tree.get_depth() + 1
+        # only count nodes that were visited above: get_depth() and get_n_leaves() of
+        # scikit-learn still include the nodes that were removed by pruning
+        leaves = [node for node in range(len(plot_tree))
+                  if plot_tree[node].index is not None and tree.children_left[node] == -1]
+        y_length = len(leaves)
+        if y_length == 1:
+            warnings.warn("There is only one gate in the decision tree.\nNo separation at all.")
+            return None
+
+        # number of nodes on the longest path from the root to a leaf
+        tree_depth = 0
+        for node in leaves:
+            path_length = 0
+            while node != -1:
+                path_length += 1
+                node = plot_tree[node].parent
+            tree_depth = max(tree_depth, path_length)
         x_length = math.floor(tree_depth / 2)
-        y_length = self.tree.get_n_leaves()
         if x_length == 1:
             # x_length = 1 may cause some problems so add 1
             x_length = 2
@@ -1194,7 +1209,10 @@ class CART(Algo):
         elif plot_option == 3:
             print("Please visit http://127.0.0.1:8050 to view the plot")
             app = self.create_dash_gating_plot_app(y_length, x_length, tree, plot_tree, noise)
-            app.run(jupyter_mode="_none", host="0.0.0.0", port=8050, debug=False)
+            # Only this computer can open the plot. Docker needs "0.0.0.0" to reach the app from
+            # outside the container (set in the Dockerfile); it also opens the app to the network
+            host = os.environ.get("IMMUNOPHENO_PLOT_HOST", "127.0.0.1")
+            app.run(jupyter_mode="_none", host=host, port=8050, debug=False)
 
     def __init__(self, data, label):
 
