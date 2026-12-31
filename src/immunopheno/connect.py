@@ -1,4 +1,5 @@
 import requests
+import hashlib
 import random
 import json
 import logging
@@ -36,6 +37,9 @@ from networkx.algorithms.dag import dag_longest_path
 from .data_processing import ImmunoPhenoData
 from .stvea_controller import Controller
 from .dt_cart import CART
+from . import search_model
+
+DOWNLOAD_TIMEOUT = 120 # seconds without an answer from the server
 
 def _update_cl_owl():
     warnings.filterwarnings("ignore")
@@ -1339,6 +1343,11 @@ class ImmunoPhenoDB_Connect:
         self._downsample_pairwise_graph = None
         self._nn_dist = None
 
+        # Data of find_antibodies and find_celltypes, downloaded at the first search (_load_search_data)
+        self._search_fingerprint = None
+        self._search_model_data = None
+        self._search_box_data = None
+
         self.dt_imputed_reference = None
         self.dt_rpart_model = None
 
@@ -1405,6 +1414,53 @@ class ImmunoPhenoDB_Connect:
 
         return node_fam_dict
     
+    def _load_search_data(self) -> tuple:
+        """Data for find_antibodies and find_celltypes: downloaded once (~1.6 MB), again after a change of the database.
+
+        Each file is checked against its SHA-256, and against the database as it is now.
+
+        Returns:
+            tuple: (dict, dict), from search_model.load_model_data and search_model.load_box_data
+        """
+        try:
+            manifest = requests.get(f"{self.url}/data/data_manifest.json", timeout=DOWNLOAD_TIMEOUT).json()
+            fingerprint_response = requests.get(f"{self.url}/api/databasefingerprint", timeout=DOWNLOAD_TIMEOUT)
+            fingerprint = fingerprint_response.json()["fingerprint"]
+        except (ValueError, KeyError): # not JSON: a server without these files answers with a web page
+            raise RuntimeError(f"{self.url} does not offer the search data. This version of immunopheno needs an updated server.")
+
+        if manifest["database"] != fingerprint:
+            raise RuntimeError("The search data of the server does not match the current version of its database. "
+                               "The server's maintainers need to update it.")
+
+        if self._search_fingerprint != fingerprint:
+            contents = []
+            for file_name in ("search_model.json.gz", "search_boxes.json.gz"):
+                response = requests.get(f"{self.url}/data/{file_name}", timeout=DOWNLOAD_TIMEOUT)
+                if hashlib.sha256(response.content).hexdigest() != manifest["files"][file_name]:
+                    raise RuntimeError(f"The download of {file_name} is incomplete or damaged. Please try again.")
+                contents.append(response.content)
+            self._search_model_data = search_model.load_model_data(contents[0])
+            self._search_box_data = search_model.load_box_data(contents[1])
+            self._search_fingerprint = fingerprint
+
+        return self._search_model_data, self._search_box_data
+
+    def _prepare_cell_types(self, model_data: dict, id_CLs: list) -> None:
+        """Check that the cell types exist, and make those without cells of their own searchable by their descendants.
+
+        Args:
+            model_data (dict): from _load_search_data. Groups are added to it.
+            id_CLs (list): cell ontology IDs
+        """
+        with_cells = {idCL for idCL, _ in model_data["cell_types"]}
+        for idCL in id_CLs:
+            if idCL in with_cells:
+                continue
+            if idCL not in self._subgraph:
+                raise Exception(f"Error. {idCL} not found in the database")
+            search_model.add_cell_type_group(model_data, idCL, list(nx.descendants(self._subgraph, idCL)))
+
     def plot_db_graph(self, root=None) -> go.Figure:
         """Plots a graph of all cell type ontologies in the database
 
@@ -1490,8 +1546,10 @@ class ImmunoPhenoDB_Connect:
         If providing a list for "id_CLs", the function will return a table of antibodies that are
         expressed in those cell populations. If a list is also provided for "background_id_CLs", the function
         returns a table of antibodies that can distinguish cells in populations defined in "id_CLs" from those
-        defined in "background_id_CLs". Additional filters based on tissue and experiment IDs can be applied
-        to restrict the data in the query.
+        defined in "background_id_CLs". Cells that belong to both are only counted in "id_CLs". Additional filters
+        based on tissue and experiment IDs can be applied to restrict which antibodies are tested.
+
+        The model runs on this computer. The server only provides the data (about 1.6 MB, downloaded once).
 
         Args:
             id_CLs (list): list of cell populations in the form of cell ontology IDs. 
@@ -1513,61 +1571,31 @@ class ImmunoPhenoDB_Connect:
             Each set of boxplots is accessible by providing the cell population ID as the key. 
         """
 
-        # First find all descendants of the provided id_CLs. These will be included 
-        # when running the LMM
-        try: 
-            node_fam_dict = self._find_descendants(id_CLs)
-            if background_id_CLs is not None:
-                background_fam_dict = self._find_descendants(background_id_CLs)
-            else:
-                background_fam_dict = None
-        except NetworkXError as err:
-            err_msg = str(err).split(' ')[2] # Get idCL error
-            raise Exception(f"Error. {err_msg} not found in the database")
-        
-        # Call API endpoint here to get_Abs to return dataframe        
-        abs_body = {
-            "idCL": node_fam_dict,
-            "background": background_fam_dict,
-            "idBTO": idBTO,
-            "idExperiment": idExperiment
-        }
+        model_data, box_data = self._load_search_data()
+        background_id_CLs = background_id_CLs or []
+        self._prepare_cell_types(model_data, id_CLs + background_id_CLs)
 
-        timeout = (1200, 1200) # connection, read timeout
-        abs_response = requests.post(f"{self.url}/api/findabs", json=abs_body, timeout=timeout)
-
-        # Check response from server
-        if 'text/html' in abs_response.headers.get('content-type'):
-            error_msg = abs_response.text
+        # Fit the linear mixed effects model of every antibody, on this computer
+        rows = search_model.find_antibodies(model_data, id_CLs, idBTO, background_id_CLs, idExperiment)
+        if len(rows) == 0:
             raise ValueError("No antibodies found. Please retry with fewer cell types or different parameters.")
-        elif 'application/json' in abs_response.headers.get('content-type'):
-            res_JSON = abs_response.json()
-            res_df = pd.DataFrame.from_dict(res_JSON)
+
+        res_df = pd.DataFrame(rows).set_index("id").rename_axis(None)
+        proportions = id_CLs + background_id_CLs # one column each: proportion of cells that express the antibody
+        res_df[proportions] = res_df[proportions].astype(float)
+        if len(background_id_CLs) == 0:
+            # Proportion of all other cells that do NOT express the antibody
+            res_df["other"] = res_df.index.map(search_model.background_share_of_other_cells(model_data, id_CLs))
 
         # Store all summary plots for each idCL here
         idCL_plots = {}
-                            
-        # Antibodies to send to plot_antibodies endpoint
-        antibodies = list(res_df.index) 
 
         # Store all figures in a dict (key: idCL, value: figure)
         all_figures = {}
 
-        for idCL_parent, descendants in node_fam_dict.items():
-            desc_copy = descendants.copy()
-            desc_copy.insert(0, idCL_parent) # include parent when sending all idCLs to endpoint
-
-            plot_abs_body = {
-                "abs": antibodies,
-                "idcls": desc_copy
-            }
-
-            abs_plot_response = requests.post(f"{self.url}/api/plotabs", json=plot_abs_body) # send antibodies and idCLs
-            abs_plot_JSON = abs_plot_response.json() # returns a dictionary
-            abs_plot_df = pd.DataFrame.from_dict(abs_plot_JSON) # Convert into a dataframe
-            
-            # Add to dictionary
-            idCL_plots[idCL_parent] = abs_plot_df
+        for idCL in id_CLs:
+            boxes = search_model.antibody_boxes(model_data, box_data, rows, [idCL])
+            idCL_plots[idCL] = pd.DataFrame(boxes).drop(columns=["idAntibody", "group"]).rename(columns={"id": "idAntibody"})
 
         # Plot using plotly
         for idCL, summary_stats_df in idCL_plots.items():
@@ -1584,7 +1612,9 @@ class ImmunoPhenoDB_Connect:
 
         This function contains one parameter "ab_ids" to accept a list of antibody IDs. 
         This finds all cell populations that are marked by each antibody provided. Additional filters 
-        based on tissue and experiment IDs can be applied to restrict the data in the query.
+        based on tissue and experiment IDs can be applied to restrict which cell populations are tested.
+
+        The model runs on this computer. The server only provides the data (about 1.6 MB, downloaded once).
 
         Args:
             ab_ids (list): list of antibody IDs.
@@ -1606,59 +1636,24 @@ class ImmunoPhenoDB_Connect:
             by providing the antibody ID as the key.
         """
 
-        # Dict to hold results (dataframe) for each antibody
-        ab_df_dict = {}
-        
-        celltypes_body = {
-            "ab": ab_ids,
-            "idBTO": idBTO,
-            "idExp": idExperiment
-        }
-        
-        # Call API endpoint here to get dataframe
-        celltypes_response = requests.post(f"{self.url}/api/findcelltypes", json=celltypes_body)
-                           
-        if 'text/html' in celltypes_response.headers.get('content-type'):
-            res_dict_strjson = celltypes_response.text
-            raise ValueError("No cell types found. Please try with different parameters.")
-        elif 'application/json' in celltypes_response.headers.get('content-type'):
-            res_dict_strjson = celltypes_response.json() # returns a dict of string-jsons
-        
-        # Convert all of these string-jsons into dataframes
-        for key, value in res_dict_strjson.items():
-            # Convert string-json into dict
-            temp_dict = json.loads(value)
-            
-            # Convert dict into dataframe
-            temp_df = pd.DataFrame.from_dict(temp_dict)
-            
-            # Add to final dict of dfs
-            ab_df_dict[key] = temp_df
-            
-        # Check for skipped antibodies If so, then the server found no cells in the database
-        res_abs = list(res_dict_strjson.keys())
-        missing_abs = list(set(ab_ids) - set(res_abs))
-        for missing in missing_abs:
-            logging.warning(f"No cells found in the database for {missing}. Skipping {missing}")
-            
-        plotting_dfs = {} # key: ab, value: df
-        
-        for ab, celltype_res_df in ab_df_dict.items():
-            # Extract index from each dataframe
-            df_idCLs = list(celltype_res_df.index)
-            
-            # Send antibody and idCLs to get dataframe
-            plot_celltypes_body = {
-                "ab": ab,
-                "idcls": df_idCLs
-            }
-            
-            celltypes_plot_response = requests.post(f"{self.url}/api/plotcelltypes", json=plot_celltypes_body)
-            celltypes_plot_JSON = celltypes_plot_response.json() # returns a dict
-            celltypes_plot_df = pd.DataFrame.from_dict(celltypes_plot_JSON) # Convert into a dataframe
+        model_data, box_data = self._load_search_data()
 
-            # Store all of these in a dict
-            plotting_dfs[ab] = celltypes_plot_df
+        ab_df_dict = {} # results: key: ab, value: df
+        plotting_dfs = {} # key: ab, value: df
+
+        for ab in ab_ids:
+            # Fit the linear mixed effects model of every cell type, on this computer
+            rows = search_model.find_cell_types(model_data, ab, idBTO, idExperiment)
+            if len(rows) == 0:
+                logging.warning(f"No cells found in the database for {ab}. Skipping {ab}")
+                continue
+            ab_df_dict[ab] = pd.DataFrame(rows).set_index("id").rename_axis(None)
+
+            boxes = search_model.cell_type_boxes(model_data, box_data, ab, rows)
+            plotting_dfs[ab] = pd.DataFrame(boxes).drop(columns="idCL").rename(columns={"id": "idCL"})
+
+        if len(ab_df_dict) == 0:
+            raise ValueError("No cell types found. Please try with different parameters.")
 
         # Plot here using plotly
         all_figures = {}
