@@ -1733,14 +1733,17 @@ class ImmunoPhenoDB_Connect:
                         search_query: str) -> pd.DataFrame:
         """Queries the database to find cell types based on a search phrase
 
+        Parent types without cells of their own (e.g. "lymphocyte") are found too, followed by the cell types below them.
+
         Args:
             search_query (str): a plain text input that contains words that will be used
                 to look up cell types in the database.
 
         Returns:
             pd.DataFrame: Returns a dataframe containing information about each cell type.
-            This includes: cell ontology ID, cell type name, and all experiment IDs
-            in which the cell type is found in. 
+            This includes: cell ontology ID, cell type name, all experiment IDs in which the cell type is found,
+            number of cells and of subtypes (nCells, nSubtypes; subtypes included), and the parent type that it
+            was found under (foundUnder; empty if its own name matches).
         """
 
         wc_body = {

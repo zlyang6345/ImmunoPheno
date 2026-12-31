@@ -1,5 +1,6 @@
 """The search model against statsmodels, on simulated cells (search_model.py also runs on the website)."""
 import ast
+import json
 import sys
 from pathlib import Path
 
@@ -69,6 +70,18 @@ def test_group_without_own_cells(data):
     search_model.add_cell_type_group(data, "CL:parent", ["CL:0", "CL:without_cells"])
     parent, child = (search_model.find_antibodies(data, [cl_id])[0] for cl_id in ("CL:parent", "CL:0"))
     assert (parent["coeff"], parent["p_val"]) == (child["coeff"], child["p_val"])
+
+
+def test_parents_of_the_data_file(data):
+    """A parent type of the file works as target and as background, and has its name in the message."""
+    parents = [["CL:parent", "parent type", [0]], ["CL:other_parent", "other parent", [1]]]
+    file = {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in data.items()}
+    loaded = search_model.load_model_data(json.dumps({**file, "parents": parents}).encode())
+    parent, child = (search_model.find_antibodies(loaded, [target], None, [background])[0]
+                     for target, background in (("CL:parent", "CL:other_parent"), ("CL:0", "CL:1")))
+    assert (parent["coeff"], parent["p_val"]) == (child["coeff"], child["p_val"])
+    with pytest.raises(ValueError, match='"parent type" is part of your target'):
+        search_model.find_antibodies(loaded, ["CL:0"], None, ["CL:parent"])
 
 
 def test_unknown_ids_give_no_rows(data):
