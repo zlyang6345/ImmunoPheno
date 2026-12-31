@@ -32,7 +32,7 @@ def cells() -> dict:
 
 def test_panel_separates_the_types(cells):
     panel = panel_model.design_panel(cells, ["CL:0"], ["CL:1"], [], panel_size=1)
-    (antibody,), gates = panel["antibodies"], {gate["class"]: gate for gate in panel["gates"]}
+    (antibody,), gates = panel["antibodies"], {node["class"]: node for node in panel["nodes"] if node["class"]}
     assert antibody["ids"] in (["AB_0"], ["AB_1"]) and antibody["measured"] == 1
     assert all(gate["purity"] == gate["yield"] == 1 for gate in gates.values())
 
@@ -50,15 +50,39 @@ def test_fewer_antibodies_if_fewer_are_enough(cells):
     assert sum(antibody["importance"] for antibody in panel["antibodies"]) == pytest.approx(1)
 
 
-def test_gating_steps_lead_to_the_cells_of_the_gate(cells):
+def test_gating_steps_lead_to_the_cells_of_the_node(cells):
     panel = panel_model.design_panel(cells, ["CL:0", "CL:1"], panel_size=3)
-    for gate in panel["gates"]:
-        in_gate = np.array(gate["passed"]) == len(gate["steps"])
-        assert in_gate.sum() == gate["cells"]
-        assert [condition for step in gate["steps"] for condition in step] == gate["conditions"]
-        assert all(len(step) == 2 for step in gate["steps"][:-1])
-        is_class = np.array(panel["cells"]["class"]) == [c["id"] for c in panel["classes"]].index(gate["class"])
-        assert is_class[in_gate].mean() == pytest.approx(gate["purity"])
+    class_of_cell, class_ids = np.array(panel["cells"]["class"]), [c["id"] for c in panel["classes"]]
+    for node in panel["nodes"]:
+        in_node = np.array(node["passed"]) == len(node["steps"])
+        assert np.bincount(class_of_cell[in_node], minlength=len(class_ids)).tolist() == node["cells"]
+        assert [condition for step in node["steps"] for condition in step] == node["conditions"]
+        assert all(len(step) == 2 for step in node["steps"][:-1])
+        if node["class"] is not None:
+            assert (class_of_cell[in_node] == class_ids.index(node["class"])).mean() == pytest.approx(node["purity"])
+
+
+def test_tree_is_complete(cells):
+    panel = panel_model.design_panel(cells, ["CL:0", "CL:1"], panel_size=3)
+    nodes = panel["nodes"]
+    assert nodes[0]["parent"] is None and nodes[0]["cells"] == [c["cells"] for c in panel["classes"]]
+    for position, node in enumerate(nodes):
+        children = [child for child in nodes if child["parent"] == position]
+        assert len(children) == (2 if node["class"] is None else 0)
+        if children:                                              # the two children share the cells of their parent
+            assert np.sum([child["cells"] for child in children], axis=0).tolist() == node["cells"]
+    assert sorted(panel["gates"]) == [i for i, node in enumerate(nodes) if node["class"] is not None]
+
+
+@pytest.mark.parametrize("merge_option", [panel_model.MERGE_BY_CLONE, panel_model.NO_MERGE])
+def test_ids_without_ab_number(cells, merge_option):
+    """Some antibodies have no RRID, but a local id, and may be merged with one that has an RRID."""
+    cells["antibodies"][0] = ["LOCAL_x", "CD0 (x)", "clone 0"]
+    cells["antibodies"][1] = ["AB_1", "CD1", "clone 0"]
+    cells["values"].columns = ["LOCAL_x (CD0 (x))", "AB_1 (CD1)", "AB_2 (CD2)"]
+    panel = panel_model.design_panel(cells, ["CL:0"], ["CL:2"], [], panel_size=1, merge_option=merge_option)
+    ids = panel["antibodies"][0]["ids"]
+    assert ids in ([["LOCAL_x", "AB_1"], ["AB_2"]] if merge_option == panel_model.MERGE_BY_CLONE else [["LOCAL_x"], ["AB_2"]])
 
 
 def test_parent_type_uses_its_subtypes(cells):
