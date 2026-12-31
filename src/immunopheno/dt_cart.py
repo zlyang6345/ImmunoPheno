@@ -10,13 +10,13 @@ from sklearn.tree import export_graphviz
 from sklearn.tree import plot_tree
 import graphviz
 from .dt_algo import Algo
+from .panel_model import feature_importance, fit_panel_tree
 import seaborn as sns
 from plotly.subplots import make_subplots
 import plotly.offline as pyo
 import plotly.graph_objects as go
 import plotly.express as px
 import plotly.figure_factory as ff
-import logging
 
 
 class PlotNode:
@@ -122,28 +122,10 @@ class CART(Algo):
                 dot_graph = f.read()
             graphviz.Source(dot_graph).view()  # set the size of the plot
 
-    def f(self, ccp_alpha, k, random_state=None):
-        """
-        This is a helper function that will be invoked by generate_tree2.
-        This function is a discrete function.
-
-        :param ccp_alpha: A floating point number.
-        :param k: An integer to specify the desired number of features.
-        :param random_state: An integer to specify the random state.
-        :return: The generated decision tree and an integer number.
-        """
-        # given ccp_alpha and random_state, fit a decision tree.
-        clf = DecisionTreeClassifier(ccp_alpha=ccp_alpha, random_state=random_state)
-        clf.fit(self.data, self.label)
-        # the number of features whose feature importance is non-zero minus k
-        result = np.sum((clf.feature_importances_ != 0)) - k
-        return clf, result
-
     def generate_tree2(self, k, max_itr=1000, random_state=None, generate_plot=False):
         """
-        This function will use bisection method to find a decision tree that will exactly use k features.
-        This function will treat the task to find the k-feature decision tree as a root finding problem and use helper
-            function f to continuously iterate until it finds the desired decision tree.
+        This function will use bisection method to find a decision tree that will exactly use k features
+            (panel_model.fit_panel_tree, the same code as on the website). Without such a tree, self.tree stays None.
 
         :param k: An integer to specify the desired number of features.
         :param max_itr: An integer to specify the maximum number of iterations.
@@ -153,86 +135,12 @@ class CART(Algo):
             # if no random_state is specified, default to instance's random_state.
             random_state = self.random_state
 
-        if k > self.data.shape[1] or k <= 0:
-            # check k
-            # if k is larger than the total amount of features or k is smaller than 0
-            # the function terminates
-            logging.warning(f'Invalid k {k}')
+        tree = fit_panel_tree(self.data, self.label, k, max_itr=max_itr, random_state=random_state)
+        if tree is None:
             return
 
-        # large and small are two pointers that point to two ends of the interval
-        large = 1
-        large_tree, f_large = self.f(ccp_alpha=large, k=k, random_state=random_state)
-        small = 0
-        small_tree, f_small = self.f(ccp_alpha=small, k=k, random_state=random_state)
-        medium_tree = None
-        f_medium = None
-
-        if f_small < 0 or f_large > 0:
-            # prevent some extreme cases.
-            logging.warning('Unable to find tree, try generate_tree1')
-            return
-
-        epoch = 0
-        while True:
-            # use bisection method to find ccp_alpha
-
-            medium = large - (large - small) / 2
-            medium_tree, f_medium = self.f(ccp_alpha=medium, k=k, random_state=random_state)
-
-            # scenario 1:
-            if f_medium == 0 or f_large == 0 or f_small == 0:
-                # root found
-                break
-
-            # scenario 2:
-            if f_medium * f_large < 0:
-                # continue to iterate
-                small = medium
-                f_small = f_medium
-
-            # scenario 3:
-            if f_medium * f_small < 0:
-                # continue to iterate
-                large = medium
-                f_large = f_medium
-
-            # scenario 4:
-            if f_large * f_medium > 0 and f_small * f_medium > 0:
-                # Unlikely scenario. The algorithm should converge to one root.
-                logging.warning('Failed to converge.')
-                break
-
-            # scenario 5:
-            if epoch > max_itr:
-                logging.warning('Exceed the given maximum iteration.')
-                break
-
-            # increment epoch
-            epoch = epoch + 1
-
-        # store the tree
-        if f_medium == 0:
-            self.tree = medium_tree
-        elif f_large == 0:
-            self.tree = large_tree
-        elif f_small == 0:
-            self.tree = small_tree
-        else:
-            logging.warning('Failed to find the tree. Adjust hyperparameter or try generate_tree1.')
-            return
-
-        # store the feature importance
-        self.feature_importance = pd.DataFrame(self.tree.feature_importances_,
-                                               index=self.tree.feature_names_in_,
-                                               columns=['importance'])
-        # sort the score in descending order
-        self.feature_importance = self.feature_importance.sort_values('importance',
-                                                                      ascending=False)
-
-        # remove zero score features
-        non_zero_indices = (self.feature_importance.iloc[:, 0] != 0)
-        self.feature_importance = self.feature_importance[non_zero_indices]
+        self.tree = tree
+        self.feature_importance = feature_importance(tree)
 
         if generate_plot:
             # export the decision tree to a Dot file

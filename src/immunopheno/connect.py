@@ -1,13 +1,10 @@
 import requests
-import hashlib
-import random
 import json
 import logging
 import warnings
 import copy
 import pydot
 import pydotplus
-from collections import defaultdict
 from importlib.resources import files
 import io
 from io import StringIO
@@ -19,8 +16,7 @@ import scipy
 import pandas as pd
 import numpy as np
 from scipy.stats import entropy
-from sklearn.impute import KNNImputer
-from sklearn.tree import export_graphviz, _tree
+from sklearn.tree import export_graphviz
 from sklearn.preprocessing import LabelEncoder 
 
 import plotly.express as px
@@ -38,8 +34,10 @@ from .data_processing import ImmunoPhenoData
 from .stvea_controller import Controller
 from .dt_cart import CART
 from . import search_model
+from .panel_model import (MERGE_BY_CLONE, MERGE_BY_TARGET, _get_leaf_paths, _impute_dataset_by_type, _prune_tree,
+                          _purity_and_yield, _remove_all_zeros_or_na, prepare_reference, subtract_shift)
 
-DOWNLOAD_TIMEOUT = 120 # seconds without an answer from the server
+DOWNLOAD_TIMEOUT = 300 # seconds without an answer from the server (it may have to build the data first)
 
 def _update_cl_owl():
     warnings.filterwarnings("ignore")
@@ -351,195 +349,6 @@ def _plot_celltypes_graph(ab_id: str,
     return fig
 
 # Functions used for run_stvea
-def _remove_all_zeros_or_na(protein_df):
-    # Check if any row in the DataFrame has all NAs or all zeros
-    rows_to_exclude = protein_df.apply(lambda row: all(row.isna() | (row == 0)), axis=1)
-    
-    # Filter out rows to keep only those that do not meet the exclusion conditions
-    filtered_df_rows = protein_df[~rows_to_exclude]
-
-    # Check if any column in the DataFrame has all NAs or all zeros
-    columns_to_exclude = filtered_df_rows.apply(lambda col: all(col.isna() | (col == 0)), axis=0)
-    
-    # Filter out columns to keep only those that do not meet the exclusion conditions
-    filtered_df = filtered_df_rows.loc[:, ~columns_to_exclude]
-
-    # Display the modified DataFrame
-    return filtered_df
-
-def _filter_imputed(imputed_df_with_na, rho):
-    # First check if dataframe has any NAs to start with
-    has_na = imputed_df_with_na.isna().any().any()
-    if not has_na:
-        return imputed_df_with_na
-
-    # Extract all columns other than "idCL"
-    imputed_ab = imputed_df_with_na.loc[:, imputed_df_with_na.columns != "idCL"]
-
-    # Create a "mask" table where 0s = values not NA in the imputed table, 1s = values that were NAs in the imputed table
-    imputed_ab_mask = imputed_ab.isna()
-    imputed_bool = imputed_ab_mask.astype(int)
-
-    ## Creating weights for ROWS
-    # For each row, count the number of 1s and sum them
-    row_sums = imputed_bool.sum(axis=1)
-    
-    # Create a new DataFrame to store row index and its sum
-    row_sums_df = pd.DataFrame({'Row': imputed_bool.index, 'Sum': row_sums})
-
-    # Apply weights based on the number of rows
-    row_sums_df['Weighted_Sum'] = row_sums_df['Sum'] * len(imputed_bool.index) * rho
-
-    ## Creating weights for COLUMNS
-    # For each column, count the number of 1s and sum them
-    col_sums = imputed_bool.sum(axis=0)
-    
-    # Create a new DataFrame to store column index and its sum
-    col_sums_df = pd.DataFrame({'Column': imputed_bool.columns, 'Sum': col_sums})
-    
-    # Apply weights based on the number of columns
-    col_sums_df['Weighted_Sum'] = col_sums_df['Sum'] * len(imputed_bool.columns) * (1 - rho)
-
-    ## Finding max weighted sum & frequency for ROWS
-    max_row_sum = row_sums_df['Weighted_Sum'].max()
-    
-    # Find rows with the max sum
-    max_row_sum_rows = row_sums_df[row_sums_df['Weighted_Sum'] == max_row_sum]
-    
-    # Check if there are multiple rows with the max sum
-    multiple_max_row_sums = len(max_row_sum_rows) > 1
-    
-    ## Finding max weighted sum & frequency for COLUMNS
-    # Find the max sum in columns
-    max_col_sum = col_sums_df['Weighted_Sum'].max()
-    
-    # Find columns with the max sum
-    max_col_sum_cols = col_sums_df[col_sums_df['Weighted_Sum'] == max_col_sum]
-    
-    # Check if there are multiple columns with the max sum
-    multiple_max_col_sums = len(max_col_sum_cols) > 1
-
-    # Deciding which row or column to filter out
-    # First priority: higher max weighted sum
-    if max_row_sum > max_col_sum:
-        # In this case, we want to filter out all the rows with this max sum
-        filtered_imputed = imputed_df_with_na.loc[~imputed_df_with_na.index.isin(max_row_sum_rows.index)]
-        
-    elif max_col_sum > max_row_sum:
-        # In this case, we want to filter out all columns with this max sum
-        filtered_imputed = imputed_df_with_na.drop(columns=list(max_col_sum_cols.index))
-        
-    elif max_row_sum == max_col_sum:
-        # Tiebreaker condition based on frequency of the max weight
-        if len(max_row_sum_rows) > len(max_col_sum_cols):
-            # If there were more frequent max sums in rows, then drop those
-            filtered_imputed = imputed_df_with_na.loc[~imputed_df_with_na.index.isin(max_row_sum_rows.index)]
-        elif len(max_col_sum_cols) > len(max_row_sum_rows):
-            # If there were more frequent max sums in cols, then drop those
-            filtered_imputed = imputed_df_with_na.drop(columns=list(max_col_sum_cols.index))
-
-        elif len(max_row_sum_rows) == len(max_col_sum_cols):
-            # If there is the same max, and the same frequency in either row/columns, randomly choose
-            # Generate a random number between 0 and 1
-            random_number = random.randint(0, 1)
-
-            if random_number == 0: # Drop rows
-                filtered_imputed = imputed_df_with_na.loc[~imputed_df_with_na.index.isin(max_row_sum_rows.index)]
-            elif random_number == 1: # Drop columns
-                filtered_imputed = imputed_df_with_na.drop(columns=list(max_col_sum_cols.index))
-            
-    return filtered_imputed
-
-def _keep_calling_filter_imputed(original_imputed_df, rho):
-    # Empty dataframe to hold results & constantly update
-    modified_imputed_df = pd.DataFrame()
-    
-    # Initialize a flag to track changes
-    still_has_NA = True
-    
-    # Keep looping until no NAs remain in the dataframe
-    while still_has_NA:
-        # Call filter_imputed and get the modified imputed table
-        modified_imputed_df = _filter_imputed(original_imputed_df, rho=rho)
-        
-        # Check if the current modified_imputed_df has any NAs remaining
-        if not (modified_imputed_df.isna().any().any()):
-            # If they are the same, set the flag to False to exit the loop
-            still_has_NA = False
-        else:
-            # If there are still NAs, update the imputed_df with the new modified_imputed_df for next call
-            original_imputed_df = modified_imputed_df
-    
-    # Return the final modified_idCLs
-    return modified_imputed_df
-
-def _impute_dataset_by_type(downsampled_df, rho):
-    # Find all unique idCLs in the table
-    unique_idCLs = list(set(downsampled_df['idCL']))
-
-    imputed_dataframes = []
-    
-    # For each idCL, find the rows in the table
-    for idCL in unique_idCLs:
-        subtable = downsampled_df.loc[downsampled_df['idCL'] == idCL]
-
-        # Get all antibody values from this table (exclude last two columns). This is what will be imputed
-        remaining_ab = [ab for ab in subtable.columns if (ab != 'idCL' and ab != 'idExperiment')]
-        subtable_ab_to_impute = subtable[remaining_ab]
-        # Handle cases where a column (antibody) is all NaN
-        subtable_ab_drop = subtable_ab_to_impute.dropna(axis="columns", how="all")
-
-        # Dynamically adjust k. If num cells in table < 10, set k = num cells
-        # Otherwise, k will be 10 by default
-        if (len(subtable_ab_drop)) < 10:
-            k = len(subtable_ab_drop)
-        else:
-            k = 10
-
-        # Impute the values in
-        imputer = KNNImputer(n_neighbors=k, weights="distance")
-        imputed_np = imputer.fit_transform(subtable_ab_drop.to_numpy())
-        
-        # Put these imputed values back into the dataframe
-        imputed_df = pd.DataFrame(imputed_np, index=subtable_ab_drop.index, columns=subtable_ab_drop.columns)
-        imputed_dataframes.append(imputed_df)
-
-    # Combine all imputed dataframes back to each other by row
-    combined_imputed_df = pd.concat(imputed_dataframes, axis=0)
-
-    # For antibodies that still have NAs after imputation, repeatedly filter them out based on row/column heuristic
-    # combined_imputed_dropped_df = combined_imputed_df.dropna(axis="columns", how="any")
-    combined_imputed_dropped_df = _keep_calling_filter_imputed(combined_imputed_df, rho=rho)
-    
-    # Remove any rows/columns that are all 0s
-    combined_imputed_dropped_filtered_df = _remove_all_zeros_or_na(combined_imputed_dropped_df)
-
-    # Retrieve all the idCLs again for all the cells
-    combined_imputed_dropped_idCLs = downsampled_df.loc[combined_imputed_dropped_filtered_df.index]["idCL"]
-    combined_imputed_df_with_idCL = pd.concat([combined_imputed_dropped_filtered_df, combined_imputed_dropped_idCLs], axis=1)
-
-    # Compare final output with the original output. See what remains, and see whether they were orignally NAs
-    final_columns = combined_imputed_df_with_idCL.columns
-    final_index = combined_imputed_df_with_idCL.index
-    original_remains = downsampled_df.loc[final_index, final_columns]
-
-    # Find statistics on the number of antibodies, cells, cell types that were imputed
-    num_columns_with_na = original_remains.isna().any().sum()
-    print("Number of antibodies imputed:", num_columns_with_na)
-
-    num_rows_with_na = original_remains.isna().any(axis=1).sum()
-    print("Number of cells imputed:", num_rows_with_na)
-
-    # Find which rows (cells) were NAs. From those cells, find number of unique cell types
-    na_rows = original_remains[original_remains.isna().any(axis=1)]
-    print("Number of cell types imputed:", len(set(na_rows["idCL"])))
-
-    # Final table
-    print("Remaining number of antibodies after imputation:", len(combined_imputed_df_with_idCL.columns) - 1) # ignore "idCL" column
-    print("Remaining number of cells after imputation:", len(final_index))
-    
-    return combined_imputed_df_with_idCL
-
 def _ebi_idCL_map(labels_df: pd.DataFrame) -> dict:
     """
     Converts a list of cell ontology IDs into readable cell type names
@@ -985,140 +794,8 @@ def _calculate_entropies_fast(transfer_matrix, cell_indices_by_type):
     return cell_type_sums, entropies_df
 
 # Antibody Panel: Pruning decision tree leaves with the same class
-def _is_leaf(tree, node_id):
-    """Check if a node is a leaf node in a sklearn tree"""
-    return tree.children_left[node_id] == _tree.TREE_LEAF and tree.children_right[node_id] == _tree.TREE_LEAF
-
-def _prune_tree(tree, node_id=0):
-    """
-    Prunes a sklearn tree recursively in-place by merging leaf nodes with the same class
-    """
-    left_child = tree.children_left[node_id]
-    right_child = tree.children_right[node_id]
-    
-    # If the current node is a leaf node, return its class name
-    if _is_leaf(tree, node_id):
-        return tree.value[node_id].argmax()
-
-    # Recursively prune the left and right children
-    left_class = right_class = None
-    if left_child != _tree.TREE_LEAF:
-        left_class = _prune_tree(tree, left_child)
-    if right_child != _tree.TREE_LEAF:
-        right_class = _prune_tree(tree, right_child)
-
-    # If both children are leaf nodes and have the same class, prune them
-    if left_child != _tree.TREE_LEAF and right_child != _tree.TREE_LEAF:
-        if _is_leaf(tree, left_child) and _is_leaf(tree, right_child) and left_class == right_class:
-            tree.children_left[node_id] = _tree.TREE_LEAF
-            tree.children_right[node_id] = _tree.TREE_LEAF
-            # tree.value[node_id] already describes the cells of both children, so it stays as it is
-            return left_class
-
-    return None
-
-def _purity_and_yield(tree, data, labels):
-    """
-    Counts the cells in every leaf node (gate) of a fitted decision tree
-
-    The cells are counted directly, because the content of tree.tree_.value depends on the
-    version of scikit-learn: numbers of cells before 1.3, fractions since then.
-
-    Parameters:
-        tree (DecisionTreeClassifier): fitted (and pruned) tree. Its classes_ must be
-            the original labels
-        data (pd.DataFrame): cells x antibodies, the data used to fit the tree
-        labels (pd.Series): label of every cell
-
-    Returns:
-        metrics (dict): leaf node ID -> (purity, yield), both between 0 and 1.
-            purity: share of the cells in the gate that belong to its cell type
-            yield: share of all cells of this cell type that are in the gate
-    """
-    labels = np.asarray(labels)
-    leaf_of_cell = tree.apply(data)
-
-    metrics = {}
-    for leaf_node in np.unique(leaf_of_cell):
-        cell_type = tree.classes_[np.argmax(tree.tree_.value[leaf_node])]
-        labels_in_gate = labels[leaf_of_cell == leaf_node]
-        num_correct = np.sum(labels_in_gate == cell_type)
-        metrics[int(leaf_node)] = (float(num_correct / len(labels_in_gate)),
-                                   float(num_correct / np.sum(labels == cell_type)))
-    return metrics
-
 #   Getting paths to each leaf node in the decision tree
-def _get_leaf_paths(tree, feature_names=None, class_names=None):
-    """
-    Get all paths to leaf nodes in a decision tree.
-
-    Parameters:
-    tree: The decision tree.
-    feature_names: Names of the features used in the decision tree.
-    class_names: Names of the classes in the target variable.
-
-    Returns:
-    List of paths, where each path is a list of conditions ending with the class name.
-    """
-    def recurse(node, path, paths):
-        # If the current node is a leaf node, record the path
-        if tree.children_left[node] == _tree.TREE_LEAF and tree.children_right[node] == _tree.TREE_LEAF:
-            # Get the class value for the leaf node
-            class_value = np.argmax(tree.value[node])
-            # Get the class name if provided, otherwise use the class value
-            class_name = class_names[class_value] if len(class_names) > 0 else class_value
-            paths.append(path + [f'class: {class_name}'] + [f'node: {node}'])
-            return
-        
-        # If the feature names are provided, use them; otherwise, use the feature index
-        if len(feature_names) > 0:
-            feature = feature_names[tree.feature[node]]
-        else:
-            feature = tree.feature[node]
-        threshold = tree.threshold[node]
-
-        # Traverse the left child
-        if tree.children_left[node] != _tree.TREE_LEAF:
-            recurse(tree.children_left[node], path + [(feature, '<=', threshold)], paths)
-        
-        # Traverse the right child
-        if tree.children_right[node] != _tree.TREE_LEAF:
-            recurse(tree.children_right[node], path + [(feature, '<=', threshold)], paths)
-
-    paths = []
-    recurse(0, [], paths)
-    return paths
-
 #   Merging similar antibodies by target or clone ID
-def _get_column_groups(column_dict, df):
-    "Finds and groups together antibodies (keys) that share the same target/cloneID (value)"
-    groups = defaultdict(list)
-    
-    # Group columns by their labels, only if they exist in the DataFrame
-    for column, group in column_dict.items():
-        if column in df.columns:
-            groups[group].append(column)
-    
-    return list(groups.values())
-
-def _merge_columns(df, column_groups):
-    "Merges columns together based on a list of provided groups"
-    merged_df = pd.DataFrame()
-    
-    for group in column_groups:
-        # Skip empty groups or groups with only one column (no merge needed)
-        if not group or len(group) == 1:
-            new_column_name = group[0] if group else None
-            merged_df[new_column_name] = df[group[0]] if new_column_name else None
-        else:
-            # Concatenate the column names for the new column name
-            new_column_name = "_".join(group)
-            
-            # Merge columns in the group using bfill and select the first non-NaN value in each row
-            merged_df[new_column_name] = df[group].bfill(axis=1).iloc[:, 0]
-    
-    return merged_df
-
 # Rpart Decision Tree functions
 def _rpart_dt_model(x_train_df, y_train_array, **kwargs):
     """Trains a decision tree model from rpart
@@ -1417,32 +1094,28 @@ class ImmunoPhenoDB_Connect:
     def _load_search_data(self) -> tuple:
         """Data for find_antibodies and find_celltypes: downloaded once (~1.6 MB), again after a change of the database.
 
-        Each file is checked against its SHA-256, and against the database as it is now.
+        The server builds the data from its database as it is now. The first download after a change of the database
+        takes up to a minute longer.
 
         Returns:
             tuple: (dict, dict), from search_model.load_model_data and search_model.load_box_data
         """
         try:
-            manifest = requests.get(f"{self.url}/data/data_manifest.json", timeout=DOWNLOAD_TIMEOUT).json()
-            fingerprint_response = requests.get(f"{self.url}/api/databasefingerprint", timeout=DOWNLOAD_TIMEOUT)
-            fingerprint = fingerprint_response.json()["fingerprint"]
-        except (ValueError, KeyError): # not JSON: a server without these files answers with a web page
+            response = requests.get(f"{self.url}/api/databasefingerprint", timeout=DOWNLOAD_TIMEOUT)
+            fingerprint = response.json()["fingerprint"]
+            if self._search_fingerprint != fingerprint:
+                contents = []
+                for endpoint in ("searchmodel", "searchboxes"):
+                    response = requests.get(f"{self.url}/api/{endpoint}", timeout=DOWNLOAD_TIMEOUT)
+                    response.raise_for_status()
+                    contents.append(response.content)
+                model_data, box_data = search_model.load_model_data(contents[0]), search_model.load_box_data(contents[1])
+                if model_data["database"] != box_data["database"]:
+                    raise RuntimeError("The database of the server changed during the download. Please try again.")
+                self._search_model_data, self._search_box_data = model_data, box_data
+                self._search_fingerprint = model_data["database"]
+        except (ValueError, KeyError, requests.HTTPError): # not the expected data: a server without these addresses
             raise RuntimeError(f"{self.url} does not offer the search data. This version of immunopheno needs an updated server.")
-
-        if manifest["database"] != fingerprint:
-            raise RuntimeError("The search data of the server does not match the current version of its database. "
-                               "The server's maintainers need to update it.")
-
-        if self._search_fingerprint != fingerprint:
-            contents = []
-            for file_name in ("search_model.json.gz", "search_boxes.json.gz"):
-                response = requests.get(f"{self.url}/data/{file_name}", timeout=DOWNLOAD_TIMEOUT)
-                if hashlib.sha256(response.content).hexdigest() != manifest["files"][file_name]:
-                    raise RuntimeError(f"The download of {file_name} is incomplete or damaged. Please try again.")
-                contents.append(response.content)
-            self._search_model_data = search_model.load_model_data(contents[0])
-            self._search_box_data = search_model.load_box_data(contents[1])
-            self._search_fingerprint = fingerprint
 
         return self._search_model_data, self._search_box_data
 
@@ -1666,7 +1339,8 @@ class ImmunoPhenoDB_Connect:
     def find_experiments(self,
                          ab: list = None,
                          idCL: list = None,
-                         idBTO: list = None) -> pd.DataFrame:
+                         idBTO: list = None,
+                         match: str = "any") -> pd.DataFrame:
         """Queries the database to find experiments under specific requirements
 
         The function must accept at least one parameter when looking up experiments. 
@@ -1678,12 +1352,15 @@ class ImmunoPhenoDB_Connect:
 
         Args:
             ab (list): list of antibody IDs.
-            idCL (list): list of cell populations in the form of cell ontology IDs.
+            idCL (list): list of cell populations in the form of cell ontology IDs. Their subtypes count too.
             idBTO (list): list of tissues in the form of BRENDA tissue ontology IDs.
+            match (str): "any": experiments with at least one of the antibodies, on at least one of the cell populations.
+                "all": experiments with every antibody, on every one of the cell populations. Defaults to "any".
 
         Returns:
             pd.DataFrame: Returns a dataframe containing information about each experiment.
-            This includes its database ID, name, type, PMID, DOI, tissue ID, and tissue name.
+            This includes its database ID, name, type, PMID, DOI, tissue ID, tissue name, and number of cells
+            of the cell populations (nCells).
         """
 
         if ab is None and idCL is None and idBTO is None:
@@ -1692,7 +1369,8 @@ class ImmunoPhenoDB_Connect:
         exp_body = {
             "ab": ab,
             "idCL": idCL,
-            "idBTO": idBTO
+            "idBTO": idBTO,
+            "match": match
         }
         
         exp_response = requests.post(f"{self.url}/api/findexperiments", json=exp_body)
@@ -3008,10 +2686,8 @@ class ImmunoPhenoDB_Connect:
         reversed_dict = _reverse_fam_dict(target_node_fam_dict)
         self._original_antibody_panel_reference["idCL"] = self._original_antibody_panel_reference["idCL"].map(reversed_dict).fillna(self._original_antibody_panel_reference['idCL'])
                         
-        # Keep track of cells originally marked as background
-        background_cells_to_relabel = self._original_antibody_panel_reference[self._original_antibody_panel_reference['background'] == True].index
-        res_df_no_background_column = self._original_antibody_panel_reference.drop(columns=["background"], inplace=False)
-        print("Initial number of antibodies in reference:", len(res_df_no_background_column.columns) - 2) # Ignore "idCL" and "idExperiment column 
+        print("Initial number of antibodies in reference:",
+              len(self._original_antibody_panel_reference.columns) - 3) # Ignore "idCL", "idExperiment" and "background"
 
         # Merging antibodies
         # Make an API call to the server to get the "antibodies" table from the database
@@ -3020,42 +2696,17 @@ class ImmunoPhenoDB_Connect:
         antibodies_table = pd.DataFrame.from_dict(antibodies_JSON)
         antibodies_table["idAntibody_renamed"] = antibodies_table["idAntibody"] + " (" + antibodies_table["abTarget"] + ")"
 
-        if merge_option == 1:
-            print("Merging antibodies by clone ID...")
-            clone_dict = dict(zip(antibodies_table['idAntibody_renamed'], antibodies_table['cloneID']))
-            clone_ab_groups = _get_column_groups(clone_dict, res_df_no_background_column)
-            df_to_impute = _merge_columns(res_df_no_background_column, clone_ab_groups)
-
-            # Add back in the idCL column (needed for imputation)
-            df_to_impute["idCL"] = res_df_no_background_column["idCL"]
-            
-            num_columns_merged = len(res_df_no_background_column.columns) - len(df_to_impute.columns)
-            print("Number of antibodies merged:", num_columns_merged)
-            print("Remaining antibodies after merging:", len(df_to_impute.columns))
-        
-        elif merge_option == 2:
-            print("Merging antibodies by antibody target...")
-            abTarget_dict = dict(zip(antibodies_table['idAntibody_renamed'], antibodies_table['abTarget']))
-            abTarget_ab_groups = _get_column_groups(abTarget_dict, res_df_no_background_column)
-            df_to_impute = _merge_columns(res_df_no_background_column, abTarget_ab_groups)
-
-            # Add back in the idCL column (needed for imputation)
-            df_to_impute["idCL"] = res_df_no_background_column["idCL"]
-            
-            num_columns_merged = len(res_df_no_background_column.columns) - len(df_to_impute.columns)
-            print("Number of antibodies merged:", num_columns_merged)
-            print("Remaining antibodies after merging:", len(df_to_impute.columns))
-            
-        else:
-            df_to_impute = res_df_no_background_column
+        # Column of the antibodies table that the merged antibodies have in common
+        merge_column = {MERGE_BY_CLONE: "cloneID", MERGE_BY_TARGET: "abTarget"}.get(merge_option)
+        if merge_column is None:
             print("Skipping antibody merging...")
+            antibody_groups = None
+        else:
+            print(f"Merging antibodies by {merge_column}...")
+            antibody_groups = dict(zip(antibodies_table["idAntibody_renamed"], antibodies_table[merge_column]))
 
-        # Impute missing values in
-        print("Imputing missing values...")
-        imputed_ab_panel = _impute_dataset_by_type(df_to_impute, rho=rho)
-        # Re-assign background cells earlier as "Other" for their cell type
-        indices_to_update = imputed_ab_panel.index.intersection(background_cells_to_relabel)
-        imputed_ab_panel.loc[indices_to_update, 'idCL'] = "Other"
+        # Merge antibodies, impute missing values, and re-assign background cells as "Other"
+        imputed_ab_panel = prepare_reference(self._original_antibody_panel_reference, antibody_groups, rho=rho)
 
         # After sending payload to API endpoint, retrieve the dataframe back 
         return imputed_ab_panel  # store this in the class somewhere
@@ -3136,13 +2787,8 @@ class ImmunoPhenoDB_Connect:
                                                 experiment=experiment,
                                                 seed=seed,
                                                 merge_option=merge_option)
-        # Apply correction value
-        self.antibody_panel_imputed_reference = imputed_ab_panel.copy(deep=True).applymap(
-            lambda x: x - shift if isinstance(x, (int, float)) and x != 0 else x)
-
-        # Replace any negative values in the reference dataset with zero
-        self.antibody_panel_imputed_reference = self.antibody_panel_imputed_reference.applymap(
-            lambda x: 0 if isinstance(x, (int, float)) and x < 0 else x)
+        # Apply correction value; negative values become zero
+        self.antibody_panel_imputed_reference = subtract_shift(imputed_ab_panel, shift)
 
         normalized_counts = self.antibody_panel_imputed_reference.loc[:, self.antibody_panel_imputed_reference.columns != 'idCL']
         idCLs = pd.DataFrame(self.antibody_panel_imputed_reference["idCL"])
