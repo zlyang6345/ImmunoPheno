@@ -639,7 +639,7 @@ class Mapping:
 
         # define a helper function
         def helper(row, index):
-            idx = nn_idx.loc[index, ]
+            idx = nn_idx.loc[index]
             row[idx] = nn_dists.loc[index]
             return row
 

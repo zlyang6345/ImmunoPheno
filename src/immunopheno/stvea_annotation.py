@@ -31,7 +31,7 @@ class Annotation:
         cite_cluster_assignment = deepcopy(self.stvea.cite_cluster)
         cite_cluster_assignment = cite_cluster_assignment.astype("category")
         cite_cluster_assignment_dummies = pd.get_dummies(cite_cluster_assignment, prefix="", prefix_sep="")
-        cite_cluster_assignment_dummies = cite_cluster_assignment_dummies.applymap(lambda x: 1 if x else 0)
+        cite_cluster_assignment_dummies = cite_cluster_assignment_dummies.astype(int)
         self.stvea.transfer_matrix.columns = cite_cluster_assignment_dummies.index
 
         # transfer labels from CITE to CODEX

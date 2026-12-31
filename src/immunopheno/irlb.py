@@ -1,7 +1,6 @@
 import numpy as np
 import scipy.sparse as sp
 import warnings
-from joblib.numpy_pickle_utils import xrange
 # Author: Michael Kane and B. W. Lewis
 # https://github.com/bwlewis/irlbpy/blob/master/irlb/irlb.py
 # import pdb
@@ -141,7 +140,7 @@ def irlb(A,n,tol=0.0001,maxit=50, random_state=0):
     V[:,k] = F 
     B = np.zeros((m_b,m_b))
     # Improve this! There must be better way to assign diagonal...
-    for l in xrange(0,k):
+    for l in range(0,k):
       B[l,l] = S[1][l]
     B[0:k,k] = R[0:k]
     # Update the left approximate singular vectors
